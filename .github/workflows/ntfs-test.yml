@@ -1,0 +1,93 @@
+name: NTFS compression practical
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ntfs-compression:
+    runs-on: windows-latest
+    steps:
+      - name: Get the test files
+        uses: actions/checkout@v4
+
+      - name: Measure Windows NTFS compression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Windows API: size stored on disk after NTFS compression, in bytes.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          public static class NtfsCompressedSize {
+              [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+              private static extern uint GetCompressedFileSizeW(string path, out uint high);
+
+              public static long GetBytes(string path) {
+                  uint high;
+                  uint low = GetCompressedFileSizeW(path, out high);
+                  if (low == uint.MaxValue) {
+                      int error = Marshal.GetLastWin32Error();
+                      if (error != 0) throw new Win32Exception(error);
+                  }
+                  return ((long)high << 32) | low;
+              }
+          }
+          '@
+
+          $files = @(
+            'text_file.txt',
+            'executable_file.exe',
+            'image_file.tif',
+            'large_pdf_file.pdf'
+          )
+
+          $work = Join-Path $env:TEMP ('ntfs-test-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $drive = (Get-Item $work).PSDrive.Name
+          $fs = (Get-Volume -DriveLetter $drive).FileSystem
+          if ($fs -ne 'NTFS') {
+            throw "The Windows runner temp drive is $fs, not NTFS. Cannot measure NTFS compression."
+          }
+
+          $results = foreach ($file in $files) {
+            $originalPath = Join-Path $env:GITHUB_WORKSPACE $file
+            if (-not (Test-Path -LiteralPath $originalPath)) {
+              throw "Missing file in repository: $file"
+            }
+
+            $testPath = Join-Path $work $file
+            Copy-Item -LiteralPath $originalPath -Destination $testPath
+            $originalSize = (Get-Item -LiteralPath $originalPath).Length
+
+            & compact.exe /C /F $testPath | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "NTFS compression failed: $file" }
+
+            $attributes = (Get-Item -LiteralPath $testPath).Attributes
+            if (($attributes -band [System.IO.FileAttributes]::Compressed) -eq 0) {
+              throw "NTFS compression was not enabled for $file"
+            }
+
+            $compressedSize = [NtfsCompressedSize]::GetBytes($testPath)
+            [pscustomobject]@{
+              File = $file
+              Program = 'NTFS'
+              'Original bytes' = $originalSize
+              'Compressed bytes' = $compressedSize
+              'Compression ratio' = [math]::Round($compressedSize / $originalSize, 6)
+            }
+          }
+
+          $results | Format-Table -AutoSize | Out-String | Write-Host
+          $csvPath = Join-Path $env:GITHUB_WORKSPACE 'ntfs_results.csv'
+          $results | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+
+      - name: Download the NTFS results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-results
+          path: ntfs_results.csv
